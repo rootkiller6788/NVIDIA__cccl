@@ -43,6 +43,41 @@
 
 namespace cuda::experimental
 {
+//! @brief Apply a transform operator to inputs distributed over a communicator.
+//!
+//! Applies `__op` to every element of each rank's input and writes the result to the
+//! corresponding position of that rank's output. The operation is rank-local: a rank reads only
+//! the elements it owns, and no value moves between ranks. Each output therefore holds exactly as
+//! many values as the matching input size gives, in the same order as the input.
+//!
+//! The communicators, environments, input iterators, input sizes, and output iterators are
+//! iterated in lockstep. Each tuple describes one local communicator rank. This overload is
+//! intended for a thread or process that owns multiple local GPUs. For example, if each process
+//! owns two GPUs, each process can pass both local ranks in one call, as shown in the test below.
+//!
+//! @snippet transform/range_basic.cu transform
+//!
+//! All five outer ranges must have the same length. The algorithm caps lockstep iteration at the
+//! shortest range, but this must not be relied upon and may change at any time. Each input
+//! iterator must refer to readable device-accessible storage for at least as many values as the
+//! corresponding input size gives, and each output iterator must refer to writable
+//! device-accessible storage for the same number of values.
+//!
+//! An output iterator may alias its input iterator, which transforms that rank in place. Any
+//! other overlap between an input and an output gives undefined behavior.
+//!
+//! Each environment supplies the *required* stream and optional memory resource for its local
+//! rank, and is also forwarded to the underlying CUB algorithms, so it may carry any parameters
+//! CUB recognizes.
+//!
+//! @param[in] __policy The result policy object. Currently must be `cudax::distributed`.
+//! @param[in] __comms The range of communicators.
+//! @param[in] __envs The range of execution environments. Each environment must contain a
+//!                   stream.
+//! @param[in] __input_iters The range of per-communicator input iterators.
+//! @param[in] __num_items_range A range of sizes per input iterator to transform.
+//! @param[out] __output_iters The range of per-communicator output iterators.
+//! @param[in] __op The operator applied to every input element.
 _CCCL_TEMPLATE(class _Policy,
                class _CommRange,
                class _EnvRange,
@@ -103,6 +138,34 @@ _CCCL_HOST_API void transform(
   }
 }
 
+//! @brief Apply a transform operator to a single input over one communicator.
+//!
+//! Applies `__op` to every element of `__input_iter` and writes the result to the corresponding
+//! position of `__output_iter`. The operation is rank-local: `__comm` reads only the elements it
+//! owns, and no value moves between ranks. The output therefore holds exactly `__num_items`
+//! values, in the same order as the input.
+//!
+//! This convenience overload forwards one communicator, environment, input iterator, input size,
+//! and output iterator to the range-based overload. It is intended for a thread or process that
+//! owns one local GPU. See the range overload for a description of the algorithm.
+//!
+//! @snippet transform/single_comm_basic.cu transform_single_range
+//!
+//! `__input_iter` must refer to readable device-accessible storage for at least `__num_items`
+//! values, and `__output_iter` must refer to writable device-accessible storage for the same
+//! number of values. `__output_iter` may alias `__input_iter`, which transforms the input in
+//! place. Any other overlap gives undefined behavior.
+//!
+//! The environment supplies the stream and optional memory resource for the local rank, and is
+//! also forwarded to the underlying CUB algorithms.
+//!
+//! @param[in] __policy The result policy object. Currently must be `cudax::distributed`.
+//! @param[in] __comm The communicator.
+//! @param[in] __env The execution environment. Must contain a stream.
+//! @param[in] __input_iter The local input iterator.
+//! @param[in] __num_items The number of items in `__input_iter` to transform.
+//! @param[out] __output_iter The local output iterator.
+//! @param[in] __op The operator applied to every input element.
 _CCCL_TEMPLATE(class _Policy, class _Comm, class _Env, class _InputIt, class _SizeT, class _OutputIt, class _TransformOp)
 _CCCL_REQUIRES(__communicator<_Comm> _CCCL_AND ::cuda::std::random_access_iterator<_InputIt>
                  _CCCL_AND ::cuda::std::random_access_iterator<_OutputIt>)
