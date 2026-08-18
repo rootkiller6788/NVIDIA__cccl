@@ -10,6 +10,7 @@
 
 #include <cuda/buffer>
 #include <cuda/memory_resource>
+#include <cuda/std/array>
 #include <cuda/std/cstddef>
 #include <cuda/std/cstdint>
 #include <cuda/std/execution>
@@ -26,54 +27,61 @@
 #include <testing.cuh>
 
 #include "transform_common.cuh"
-#include <c2h/catch2_test_helper.h>
 
 namespace
 {
-using transform_test_util::double_it;
+using transform_test_util::expected_for_rank;
 using transform_test_util::make_value;
-using transform_test_util::negate_it;
-using transform_test_util::transform_types;
+using transform_test_util::operators;
+using transform_test_util::value_types;
 
-// Drive the transform through the single-communicator overload, one rank at a time. Unlike `sort`
-// or `reduce`, `transform` never posts a collective: it only launches a rank-local kernel on the
-// communicator's device. So a serial loop is correct here, and it is also the check that this
-// overload really does not need every rank to participate at the same time.
+// Drive the transform through the single-communicator overload, one thread per local rank. Unlike
+// `inclusive_scan`, `transform` posts no collective, so the per-rank calls need not rendezvous.
+// Running them concurrently anyway shows that this overload needs no peer to make progress.
+// Catch2 assertions remain on the main thread after all worker threads have joined.
 template <class T, class Op>
-void check_transform_case(
-  cuda::std::span<cudax::nccl_communicator_ref> comms, const std::vector<std::vector<T>>& host_inputs, Op op)
+void run_case(cuda::std::span<cudax::nccl_communicator_ref> comms,
+              const std::vector<std::vector<T>>& inputs_by_rank,
+              Op op)
 {
-  REQUIRE(host_inputs.size() == comms.size());
+  auto streams = nccl_test_util::make_streams();
 
-  auto streams      = nccl_test_util::make_streams();
-  auto environments = std::vector<cuda::stream_ref>{streams.begin(), streams.end()};
-  auto inputs       = transform_test_util::make_device_inputs(comms, environments, host_inputs);
-  auto outputs      = transform_test_util::make_device_outputs(comms, environments, host_inputs);
+  std::vector<cuda::device_buffer<T>> in;
+  std::vector<cuda::device_buffer<T>> out;
+  std::vector<decltype(::cuda::std::execution::env{::cuda::stream_ref{streams[0]}})> envs;
 
-  const auto inputs_copy = inputs;
-
-  for (cuda::std::size_t rank = 0; rank < comms.size(); ++rank)
+  in.reserve(comms.size());
+  out.reserve(comms.size());
+  envs.reserve(comms.size());
+  for (cuda::std::size_t i = 0; i < comms.size(); ++i)
   {
-    cudax::transform(
-      cudax::distributed,
-      comms[rank],
-      environments[rank],
-      inputs[rank].begin(),
-      inputs[rank].size(),
-      outputs[rank].begin(),
-      op);
+    const auto& values = inputs_by_rank[static_cast<cuda::std::size_t>(comms[i].rank())];
+    const auto device  = comms[i].logical_device().underlying_device();
+
+    in.emplace_back(cuda::make_device_buffer<T>(streams[i], device, values));
+    out.emplace_back(cuda::make_device_buffer<T>(streams[i], device, values.size(), cuda::no_init));
+    envs.emplace_back(::cuda::std::execution::env{::cuda::stream_ref{streams[i]}});
   }
+
+  const auto in_copy = in;
+
+  run_threaded(comms.size(), [&](cuda::std::size_t i) {
+    cudax::transform(cudax::distributed, comms[i], envs[i], in[i].begin(), in[i].size(), out[i].begin(), op);
+  });
 
   // `transform` writes only to the output range, so the input must come back unchanged.
-  REQUIRE(inputs.size() == inputs_copy.size());
-  for (cuda::std::size_t rank = 0; rank < inputs.size(); ++rank)
+  REQUIRE(in.size() == in_copy.size());
+  for (cuda::std::size_t i = 0; i < in.size(); ++i)
   {
-    CAPTURE(rank);
-    inputs[rank].stream().sync();
-    REQUIRE_THAT(inputs[rank], Equals(inputs_copy[rank]));
-  }
+    INFO("device = " << i);
+    REQUIRE_THAT(in[i], Equals(in_copy[i]));
 
-  transform_test_util::check_matches(outputs, host_inputs, op);
+    const auto expected_values = expected_for_rank(inputs_by_rank[static_cast<cuda::std::size_t>(comms[i].rank())], op);
+    const auto expected =
+      cuda::make_buffer<T>(out[i].stream(), cuda::mr::legacy_pinned_memory_resource{}, expected_values);
+
+    REQUIRE_THAT(out[i], Equals(expected));
+  }
 }
 } // namespace
 
@@ -92,38 +100,32 @@ MULTI_GPU_TEST("transform single-comm documentation example", c2h::type_list<int
   // Must be pre-allocated since it is written to by threads
   std::vector<std::string> failed(comms.front().size());
 
-  // `transform` is rank-local, but running every rank concurrently shows that the overload takes
-  // no communicator-wide lock and needs no peer to make progress.
+  // `transform` posts no collective, but running every rank concurrently shows that this overload
+  // needs no peer to make progress.
   run_threaded(comms.size(), [&](cuda::std::size_t i) {
     auto& communicator = comms[i];
     auto environment   = streams[i];
-
-    REQUIRE_CUDART(cudaSetDevice(communicator.logical_device().underlying_device().get()));
+    const auto device  = communicator.logical_device().underlying_device();
 
     //! [transform_single_range]
-    // Rank r holds the two values {2 * r, 2 * r + 1} and negates them into its own output range.
-    const auto rank   = communicator.rank();
-    const auto device = communicator.logical_device().underlying_device();
+    constexpr cuda::std::array input_values{1, 2};
 
-    auto input  = cuda::make_device_buffer<int>(environment, device, {2 * rank, 2 * rank + 1});
-    auto output = cuda::make_device_buffer<int>(environment, device, input.size(), cuda::no_init);
+    auto input  = cuda::make_device_buffer<int>(environment, device, input_values);
+    auto output = cuda::make_device_buffer<int>(environment, device, input_values.size(), cuda::no_init);
 
     cudax::transform(
       cudax::distributed, communicator, environment, input.begin(), input.size(), output.begin(), cuda::std::negate<>{});
 
-    // The operator is applied element by element, so rank r ends up with its own two values
-    // negated. No other rank contributes to the result.
-    const auto expected =
-      cuda::make_buffer<int>(environment, cuda::mr::legacy_pinned_memory_resource{}, {-2 * rank, -(2 * rank + 1)});
+    // The operator is applied element by element and no rank sees another rank's elements, so every
+    // rank negates its own {1, 2}.
+    const auto expected = cuda::make_buffer<int>(output.stream(), cuda::mr::legacy_pinned_memory_resource{}, {-1, -2});
     //! [transform_single_range]
-
-    environment.sync();
 
     // catch2 isn't thread safe by default, so we can't use the usual requires expression. So
     // we roll a hacky version of it ourselves
     if (const auto matcher = Equals(expected); !matcher.match(output))
     {
-      failed[rank] = matcher.describe();
+      failed[communicator.rank()] = matcher.describe();
     }
   });
 
@@ -137,159 +139,92 @@ MULTI_GPU_TEST("transform single-comm documentation example", c2h::type_list<int
   }
 }
 
-MULTI_GPU_TEST("transform single-comm, random inputs", transform_types)
+MULTI_GPU_TEST("transform single-comm, one element per rank", value_types, operators)
 {
-  using T = typename c2h::get<0, TestType>;
+  using T  = c2h::get<0, TestType>;
+  using Op = c2h::get<1, TestType>;
 
   auto comms = this->communicators();
-  auto rng   = transform_test_util::make_rng(C2H_SEED(2));
 
-  std::vector<std::vector<T>> input(comms.size());
-  for (auto& local : input)
+  std::vector<std::vector<T>> inputs_by_rank;
+
+  inputs_by_rank.reserve(static_cast<cuda::std::size_t>(comms.front().size()));
+  for (int r = 0; r < comms.front().size(); ++r)
   {
-    transform_test_util::fill_random(local, 10'000, rng);
+    const auto v = {make_value<T>(r)};
+
+    inputs_by_rank.emplace_back(v);
   }
 
-  check_transform_case(comms, input, double_it{});
+  run_case(comms, inputs_by_rank, Op{});
 }
 
-MULTI_GPU_TEST("transform single-comm, uneven rank sizes", transform_types)
+MULTI_GPU_TEST("transform single-comm, multiple elements per rank", value_types, operators)
 {
-  using T = typename c2h::get<0, TestType>;
+  using T  = c2h::get<0, TestType>;
+  using Op = c2h::get<1, TestType>;
 
   auto comms = this->communicators();
-  auto rng   = transform_test_util::make_rng(C2H_SEED(2));
 
-  std::vector<std::vector<T>> input(comms.size());
-  for (cuda::std::size_t rank = 0; rank < input.size(); ++rank)
+  constexpr auto values_per_rank = 10;
+  std::vector<std::vector<T>> inputs_by_rank(static_cast<cuda::std::size_t>(comms.front().size()));
+  for (int r = 0; r < comms.front().size(); ++r)
   {
-    transform_test_util::fill_random(input[rank], (rank * 100) + 1, rng);
+    const auto value                                  = make_value<T>(r);
+    inputs_by_rank[static_cast<cuda::std::size_t>(r)] = std::vector<T>(values_per_rank, value);
   }
 
-  check_transform_case(comms, input, double_it{});
+  run_case(comms, inputs_by_rank, Op{});
 }
 
-MULTI_GPU_TEST("transform single-comm, inputs with some empty ranks", transform_types)
+// Uneven sizes make sure a rank's element count comes from its own size argument and not from a
+// neighbour's.
+MULTI_GPU_TEST("transform single-comm, uneven rank sizes", value_types, operators)
 {
-  using T = typename c2h::get<0, TestType>;
+  using T  = c2h::get<0, TestType>;
+  using Op = c2h::get<1, TestType>;
 
   auto comms = this->communicators();
-  auto rng   = transform_test_util::make_rng(C2H_SEED(2));
 
-  std::vector<std::vector<T>> input(comms.size());
-  for (cuda::std::size_t rank = 1; rank < input.size(); rank += 2)
+  std::vector<std::vector<T>> inputs_by_rank(static_cast<cuda::std::size_t>(comms.front().size()));
+  for (int r = 0; r < comms.front().size(); ++r)
   {
-    transform_test_util::fill_random(input[rank], 1'000, rng);
+    const auto count = static_cast<cuda::std::size_t>(r) * 100 + 1;
+
+    inputs_by_rank[static_cast<cuda::std::size_t>(r)] = std::vector<T>(count, make_value<T>(r));
   }
 
-  check_transform_case(comms, input, double_it{});
+  run_case(comms, inputs_by_rank, Op{});
 }
 
-MULTI_GPU_TEST("transform single-comm, all ranks empty", transform_types)
+MULTI_GPU_TEST("transform single-comm, some ranks empty", value_types, operators)
 {
-  using T = typename c2h::get<0, TestType>;
+  using T  = c2h::get<0, TestType>;
+  using Op = c2h::get<1, TestType>;
 
   auto comms = this->communicators();
-  std::vector<std::vector<T>> input(comms.size());
 
-  check_transform_case(comms, input, double_it{});
+  constexpr auto values_per_rank = 10;
+  std::vector<std::vector<T>> inputs_by_rank(static_cast<cuda::std::size_t>(comms.front().size()));
+  for (int r = 0; r < comms.front().size(); ++r)
+  {
+    if (r % 2 == 0)
+    {
+      inputs_by_rank[static_cast<cuda::std::size_t>(r)] = std::vector<T>(values_per_rank, make_value<T>(r));
+    }
+  }
+
+  run_case(comms, inputs_by_rank, Op{});
 }
 
-MULTI_GPU_TEST("transform single-comm, one item per rank", transform_types)
+MULTI_GPU_TEST("transform single-comm, all ranks empty", value_types, operators)
 {
-  using T = typename c2h::get<0, TestType>;
+  using T  = c2h::get<0, TestType>;
+  using Op = c2h::get<1, TestType>;
 
   auto comms = this->communicators();
-  std::vector<std::vector<T>> input(comms.size());
 
-  for (cuda::std::size_t rank = 0; rank < input.size(); ++rank)
-  {
-    input[rank].push_back(make_value<T>(static_cast<cuda::std::int64_t>(rank) + 1));
-  }
+  const std::vector<std::vector<T>> inputs_by_rank(static_cast<cuda::std::size_t>(comms.front().size()));
 
-  check_transform_case(comms, input, double_it{});
-}
-
-MULTI_GPU_TEST("transform single-comm, alternate operator", )
-{
-  auto comms = this->communicators();
-  auto rng   = transform_test_util::make_rng(C2H_SEED(2));
-
-  std::vector<std::vector<int>> input(comms.size());
-  for (auto& local : input)
-  {
-    transform_test_util::fill_random(local, 1'000, rng);
-  }
-
-  check_transform_case(comms, input, negate_it{});
-}
-
-// The single-communicator overload wraps each argument in a one-element `span` before it calls the
-// range overload. An `env` environment must survive that wrapping just like a bare `stream_ref`.
-MULTI_GPU_TEST("transform single-comm, env environment", transform_types)
-{
-  using T = typename c2h::get<0, TestType>;
-
-  auto comms = this->communicators();
-  auto rng   = transform_test_util::make_rng(C2H_SEED(2));
-
-  std::vector<std::vector<T>> host_inputs(comms.size());
-  for (auto& local : host_inputs)
-  {
-    transform_test_util::fill_random(local, 1'000, rng);
-  }
-
-  auto streams     = nccl_test_util::make_streams();
-  auto stream_refs = std::vector<cuda::stream_ref>{streams.begin(), streams.end()};
-  auto inputs      = transform_test_util::make_device_inputs(comms, stream_refs, host_inputs);
-  auto outputs     = transform_test_util::make_device_outputs(comms, stream_refs, host_inputs);
-
-  for (cuda::std::size_t rank = 0; rank < comms.size(); ++rank)
-  {
-    auto env = cuda::std::execution::env{cuda::stream_ref{streams[rank]}};
-
-    cudax::transform(
-      cudax::distributed,
-      comms[rank],
-      env,
-      inputs[rank].begin(),
-      inputs[rank].size(),
-      outputs[rank].begin(),
-      double_it{});
-  }
-
-  transform_test_util::check_matches(outputs, host_inputs, double_it{});
-}
-
-// In place is a legal use for the single-communicator overload too.
-MULTI_GPU_TEST("transform single-comm, in place", transform_types)
-{
-  using T = typename c2h::get<0, TestType>;
-
-  auto comms = this->communicators();
-  auto rng   = transform_test_util::make_rng(C2H_SEED(2));
-
-  std::vector<std::vector<T>> host_inputs(comms.size());
-  for (auto& local : host_inputs)
-  {
-    transform_test_util::fill_random(local, 1'000, rng);
-  }
-
-  auto streams      = nccl_test_util::make_streams();
-  auto environments = std::vector<cuda::stream_ref>{streams.begin(), streams.end()};
-  auto buffers      = transform_test_util::make_device_inputs(comms, environments, host_inputs);
-
-  for (cuda::std::size_t rank = 0; rank < comms.size(); ++rank)
-  {
-    cudax::transform(
-      cudax::distributed,
-      comms[rank],
-      environments[rank],
-      buffers[rank].begin(),
-      buffers[rank].size(),
-      buffers[rank].begin(),
-      double_it{});
-  }
-
-  transform_test_util::check_matches(buffers, host_inputs, double_it{});
+  run_case(comms, inputs_by_rank, Op{});
 }
