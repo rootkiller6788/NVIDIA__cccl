@@ -111,16 +111,19 @@ _CCCL_HOST_API void transform(
   static_assert(::cuda::std::__is_callable_v<::cuda::get_stream_t, typename __properties::__env_type>,
                 "Environment must contain a stream");
 
-  // The operator is unary: it maps one input element to one output element. Checking the result
-  // is writable through the output iterator catches a mismatched output range here instead of
-  // deep inside CUB.
+  // The operator is unary: it maps one input element (which might be a tuple) to one output
+  // element. Checking the result is writable through the output iterator catches a mismatched
+  // output range here instead of deep inside CUB.
   static_assert(::cuda::std::indirectly_unary_invocable<_TransformOp, typename __properties::__input_iter_type>,
                 "The transform operator must be callable with the input iterator's value type");
 
-  static_assert(::cuda::std::indirectly_writable<
-                  typename __properties::__output_iter_type,
-                  ::cuda::std::indirect_result_t<_TransformOp&, typename __properties::__input_iter_type>>,
-                "The result of the transform operator must be writable through the output iterator");
+  static_assert(
+    ::cuda::std::indirectly_writable<
+      typename __properties::__output_iter_type,
+      ::cuda::std::indirect_result_t<
+        _TransformOp&,
+        ::cuda::std::projected<typename __properties::__input_iter_type, ::cuda::std::identity>>>,
+    "The result of the transform operator must be writable through the output iterator");
 
   _CCCL_NVTX_RANGE_SCOPE("cuda::experimental::transform");
 
