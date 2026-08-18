@@ -28,7 +28,6 @@
 #include <cuda/std/__iterator/concepts.h>
 #include <cuda/std/__memory/addressof.h>
 #include <cuda/std/__ranges/concepts.h>
-#include <cuda/std/__ranges/size.h>
 #include <cuda/std/__ranges/zip_view.h>
 #include <cuda/std/__type_traits/remove_reference.h>
 #include <cuda/std/__utility/move.h>
@@ -77,16 +76,16 @@ _CCCL_HOST_API void transform(
   static_assert(::cuda::std::__is_callable_v<::cuda::get_stream_t, typename __properties::__env_type>,
                 "Environment must contain a stream");
 
-  static_assert(::cuda::std::__indirectly_binary_invocable<_TransformOp,
-                                                           typename __properties::__input_iter_type,
-                                                           typename __properties::__output_iter_type>);
+  // The operator is unary: it maps one input element to one output element. Checking the result
+  // is writable through the output iterator catches a mismatched output range here instead of
+  // deep inside CUB.
+  static_assert(::cuda::std::indirectly_unary_invocable<_TransformOp, typename __properties::__input_iter_type>,
+                "The transform operator must be callable with the input iterator's value type");
 
-  const auto __num_local = ::cuda::std::ranges::size(__comms);
-
-  if (!__num_local)
-  {
-    return;
-  }
+  static_assert(::cuda::std::indirectly_writable<
+                  typename __properties::__output_iter_type,
+                  ::cuda::std::indirect_result_t<_TransformOp&, typename __properties::__input_iter_type>>,
+                "The result of the transform operator must be writable through the output iterator");
 
   _CCCL_NVTX_RANGE_SCOPE("cuda::experimental::transform");
 
